@@ -46,7 +46,7 @@ def _supermimic_status() -> str:
         return ("allmimic 已安装 · 仅 Unitree G1 · 29 DoF。"
                 "22-DoF 螃蟹的机器人配置、世界模型维度、动作库格式"
                 "与关节权重尚未移植，SuperMimic 还不能训练螃蟹。")
-    return "未找到 allmimic。SuperMimic 不可用，当前只有 PPO 能训练螃蟹。"
+    return "未找到 allmimic。它目前是 G1 人形实现，尚未移植螃蟹。当前只有 PPO 能训练螃蟹。"
 
 
 def _gpu_info() -> str:

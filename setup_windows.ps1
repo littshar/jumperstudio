@@ -33,7 +33,7 @@
 [CmdletBinding()]
 param(
     [string]$ProjectDir = "",
-    [string]$JumperDir = "D:\jumper_ws",
+    [string]$JumperDir = "",
     [string]$Python = "",
     [ValidateSet("auto", "cu126", "cu128", "cpu")]
     [string]$TorchBuild = "auto",
@@ -53,6 +53,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 if (-not $ProjectDir) { $ProjectDir = $PSScriptRoot }
+if (-not $JumperDir) { $JumperDir = $env:CRAB_JUMPER_WS }
+if (-not $JumperDir) { $JumperDir = "D:\jumper_ws" }
 $LogPath = Join-Path $ProjectDir "setup_windows.log"
 try { Start-Transcript -Path $LogPath -Append | Out-Null } catch { }
 
@@ -135,9 +137,33 @@ function Get-TorchIndex([string]$build) {
     return ("https://download.pytorch.org/whl/" + $build)
 }
 
+function Invoke-PipWithMirror([string]$Py, [string[]]$PipArgs) {
+    $attemptArgs = @("-m", "pip")
+    $attemptArgs += $PipArgs
+    try {
+        Invoke-Checked -Exe $Py -Arguments $attemptArgs
+        return
+    }
+    catch {
+        Warn ("Default PyPI download failed. Retrying with the Tsinghua mirror: " + $_.Exception.Message)
+    }
+    $mirrorArgs = $attemptArgs
+    $mirrorArgs += "--index-url"
+    $mirrorArgs += "https://pypi.tuna.tsinghua.edu.cn/simple"
+    Invoke-Checked -Exe $Py -Arguments $mirrorArgs
+}
+
 function Test-TorchCuda([string]$Py) {
     try {
         & $Py -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 3)" 2>$null
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch { return $false }
+}
+
+function Test-OrtGpuRuntime([string]$Py) {
+    try {
+        & $Py -c "import importlib.metadata as m,sys; sys.exit(0 if m.version('onnxruntime-gpu') == '1.22.0' else 3)" 2>$null
         return ($LASTEXITCODE -eq 0)
     }
     catch { return $false }
@@ -147,7 +173,34 @@ function Install-Torch([string]$Py, [string]$build) {
     $index = Get-TorchIndex $build
     $args = @("-m", "pip", "install", "--upgrade", "torch", "torchvision")
     if ($index) { $args += @("--index-url", $index) }
-    Invoke-Checked -Exe $Py -Arguments $args
+    try {
+        Invoke-Checked -Exe $Py -Arguments $args
+        return
+    }
+    catch {
+        Warn ("The PyTorch index failed. Trying mainland mirrors: " + $_.Exception.Message)
+    }
+    if ($build -eq "cpu") {
+        $mirrors = @("https://pypi.tuna.tsinghua.edu.cn/simple",
+                     "https://mirrors.aliyun.com/pypi/simple")
+    }
+    else {
+        $mirrors = @(
+            "https://mirrors.aliyun.com/pytorch-wheels/$build",
+            "https://mirror.sjtu.edu.cn/pytorch-wheels/$build")
+    }
+    foreach ($mirror in $mirrors) {
+        $mirrorArgs = @("-m", "pip", "install", "--upgrade", "torch", "torchvision",
+            "--index-url", $mirror)
+        try {
+            Invoke-Checked -Exe $Py -Arguments $mirrorArgs
+            return
+        }
+        catch {
+            Warn ("PyTorch mirror failed at ${mirror}: $($_.Exception.Message)")
+        }
+    }
+    throw "PyTorch could not be installed from the official index or mainland mirrors."
 }
 
 # --------------------------------------------------------- safety gate ----
@@ -190,16 +243,30 @@ function Setup-App($Py) {
     else {
         Info "venv already exists: $venv"
     }
-    Invoke-Checked -Exe $appPy -Arguments @("-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel")
+    Invoke-PipWithMirror -Py $appPy -PipArgs @("install", "--upgrade", "pip", "setuptools", "wheel")
     $req = Join-Path $ProjectDir "requirements.txt"
-    $pipArgs = @("-m", "pip", "install", "-r", $req)
-    if ($Reinstall) { $pipArgs = @("-m", "pip", "install", "--force-reinstall", "-r", $req) }
-    Invoke-Checked -Exe $appPy -Arguments $pipArgs
+    $pipArgs = @("install", "-r", $req)
+    if ($Reinstall) { $pipArgs = @("install", "--force-reinstall", "-r", $req) }
+    Invoke-PipWithMirror -Py $appPy -PipArgs $pipArgs
     if (-not $SkipTorch) {
         if ($Force -or -not (Test-TorchCuda $appPy)) {
             Install-Torch $appPy $script:ChosenTorch
         }
         else { Info "CUDA torch already works in the app venv." }
+    }
+    if ((Test-TorchCuda $appPy) -and -not (Test-OrtGpuRuntime $appPy)) {
+        Step "CUDA pose inference runtime"
+        Invoke-Checked -Exe $appPy -Arguments @(
+            "-m", "pip", "uninstall", "-y", "onnxruntime", "onnxruntime-gpu")
+        try {
+            Invoke-PipWithMirror -Py $appPy -PipArgs @(
+                "install", "onnxruntime-gpu==1.22.0")
+        }
+        catch {
+            Warn ("CUDA ONNX Runtime installation failed. Keeping CPU pose inference: " + $_.Exception.Message)
+            Invoke-PipWithMirror -Py $appPy -PipArgs @(
+                "install", "onnxruntime==1.22.0")
+        }
     }
 
     $xml = Join-Path $ProjectDir "assets\jumper\jumper.xml"
@@ -273,22 +340,51 @@ function Setup-Jumper($Py) {
         }
         $urls = @("https://github.com/KingKongRobotics/jumper.git")
         if (-not $NoMirror) {
-            $urls += ($GithubMirror.TrimEnd("/") + "/https://github.com/KingKongRobotics/jumper.git")
+            $urls += @(
+                "https://gitclone.com/github.com/KingKongRobotics/jumper.git",
+                "https://ghproxy.net/https://github.com/KingKongRobotics/jumper.git",
+                ($GithubMirror.TrimEnd("/") + "/https://github.com/KingKongRobotics/jumper.git"))
         }
         $cloned = $false
-        foreach ($url in $urls) {
+        if (-not $NoMirror) {
+            Step "Trying the Jumper source archive mirror"
+            $staging = Join-Path $env:TEMP ("jumper-setup-" + [guid]::NewGuid().ToString("N"))
+            $archive = Join-Path $staging "jumper.zip"
+            $extract = Join-Path $staging "extract"
+            try {
+                New-Item -ItemType Directory -Path $extract -Force | Out-Null
+                $archiveUrl = "https://ghproxy.net/https://github.com/KingKongRobotics/jumper/archive/refs/heads/main.zip"
+                Info "Downloading $archiveUrl"
+                Invoke-WebRequest -Uri $archiveUrl -OutFile $archive -TimeoutSec 180 -UseBasicParsing
+                Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+                $source = Join-Path $extract "jumper-main"
+                if (-not (Test-Path (Join-Path $source "scripts\train.py"))) {
+                    throw "The source archive does not contain scripts/train.py."
+                }
+                Move-Item -LiteralPath $source -Destination $JumperDir
+                $cloned = $true
+            }
+            catch { Warn ("Source archive mirror failed: " + $_.Exception.Message) }
+            finally { if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force } }
+        }
+        if (-not $cloned) { foreach ($url in $urls) {
             Info "Cloning $url"
             try {
-                git clone $url $JumperDir
+                git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 -c http.timeout=30 clone --depth 1 $url $JumperDir
                 if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $JumperDir "scripts\train.py"))) {
                     $cloned = $true
                     break
                 }
             }
             catch { Warn ("clone failed: " + $_.Exception.Message) }
-        }
+            if (-not $cloned -and (Test-Path $JumperDir)) {
+                # This path was absent or empty before the loop. Remove the
+                # partial clone so the next mirror can use the same target.
+                Remove-Item -LiteralPath $JumperDir -Recurse -Force
+            }
+        } }
         if (-not $cloned) {
-            throw "Could not clone Jumper (GitHub is blocked on this network; the mirror is $GithubMirror)."
+            throw "Could not download Jumper through Git or the source archive mirrors."
         }
     }
     else { Info "Jumper already present: $JumperDir" }
@@ -303,7 +399,7 @@ function Setup-Jumper($Py) {
         Invoke-Checked -Exe $Py.Exe -Arguments ($Py.Pre + @("-m", "venv", $jvenv))
     }
     else { Info "venv already exists: $jvenv" }
-    Invoke-Checked -Exe $jpy -Arguments @("-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel")
+    Invoke-PipWithMirror -Py $jpy -PipArgs @("install", "--upgrade", "pip", "setuptools", "wheel")
     if (-not $SkipTorch) {
         if ($Force -or -not (Test-TorchCuda $jpy)) {
             Install-Torch $jpy $script:ChosenTorch
@@ -320,7 +416,14 @@ function Setup-Jumper($Py) {
     }
     catch { $installed = $false }
     if ($Force -or -not $installed) {
-        Invoke-Checked -Exe $jpy -Arguments @("-m", "pip", "install", "-e", ".") -WorkingDirectory $JumperDir
+        try {
+            Invoke-Checked -Exe $jpy -Arguments @("-m", "pip", "install", "-e", ".") -WorkingDirectory $JumperDir
+        }
+        catch {
+            Warn "Training dependencies failed on the default PyPI index. Retrying with the Tsinghua mirror."
+            Invoke-Checked -Exe $jpy -Arguments @("-m", "pip", "install", "-e", ".",
+                "--index-url", "https://pypi.tuna.tsinghua.edu.cn/simple") -WorkingDirectory $JumperDir
+        }
     }
     else { Info "mjrl-lab already installed (editable)." }
 

@@ -7,7 +7,6 @@ import os
 import shutil
 import time
 import traceback
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +24,7 @@ from app.constants import (
     SUPPORTED_VIDEO_EXT,
 )
 from app.core.crab_model import CrabModel
+from app.core.live_camera import LiveCameraWorker, LiveRetargetWorker
 from app.core.retarget import build_crab_commands, compute_human_channels
 from app.core.s2d_pipeline import process_video
 from app.ui.crab_view import CrabView
@@ -186,6 +186,13 @@ class MainWindow(QMainWindow):
         self.import_btn = QPushButton("导入视频")
         self.import_btn.setObjectName("accentBtn")
         self.import_btn.clicked.connect(self._pick_file)
+        self.camera_btn = QPushButton("实时摄像头")
+        self.camera_btn.setToolTip("实时捕捉画面并识别人体姿态")
+        self.camera_btn.clicked.connect(self._start_camera_capture)
+        self.live_train_btn = QPushButton("开始实时训练")
+        self.live_train_btn.setEnabled(False)
+        self.live_train_btn.setToolTip("将摄像头动作流持续送入 PPO 训练")
+        self.live_train_btn.clicked.connect(self._toggle_live_training)
         self.history_btn = QPushButton("历史")
         self.history_btn.setToolTip("最近导入的视频 · 右键删除")
         self.history_btn.clicked.connect(self._open_history)
@@ -196,15 +203,20 @@ class MainWindow(QMainWindow):
         self.settings_btn = QPushButton("设置")
         self.settings_btn.clicked.connect(self._open_settings)
         self.transport.add_leading(self.import_btn)
+        self.transport.add_leading(self.camera_btn)
+        self.transport.add_leading(self.live_train_btn)
         self.transport.add_leading(self.history_btn)
         self.transport.add_leading(self.reanalyze_btn)
         self.transport.add_leading(self.settings_btn)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(self._card("导入视频", self.video_panel))
-        splitter.addWidget(self._card("螃蟹预览", self.crab_view,
-                                     tip="鼠标拖动旋转 · 滚轮缩放"))
-        splitter.setSizes([640, 640])
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.video_card = self._card("导入视频", self.video_panel)
+        self.video_card_title = self.video_card.findChild(QLabel, "panelTitle")
+        self.crab_card = self._card(
+            "螃蟹预览", self.crab_view, tip="鼠标拖动旋转 · 滚轮缩放")
+        self.main_splitter.addWidget(self.video_card)
+        self.main_splitter.addWidget(self.crab_card)
+        self.main_splitter.setSizes([640, 640])
 
         self.curves_card = self._card("动作曲线", self.curves,
                                       tip="躯干欧拉角 / 钳关节指令")
@@ -222,7 +234,7 @@ class MainWindow(QMainWindow):
         body.setContentsMargins(12, 8, 12, 8)
         body.setSpacing(8)
         body.addLayout(top_row)
-        body.addWidget(splitter, stretch=1)
+        body.addWidget(self.main_splitter, stretch=1)
         body.addWidget(self.curves_card)
         body.addWidget(self.transport)
 
@@ -236,6 +248,12 @@ class MainWindow(QMainWindow):
 
         # --- state
         self.worker: AnalysisWorker | None = None
+        self._camera_worker: LiveCameraWorker | None = None
+        self._live_retarget_worker: LiveRetargetWorker | None = None
+        self._live_payload: dict | None = None
+        self._live_mode = False
+        self._live_training = False
+        self._last_live_curve_update = 0.0
         self._person_payloads: list[dict] = []
         self._current_video: Path | None = None
         self.playing = False
@@ -604,6 +622,140 @@ class MainWindow(QMainWindow):
         if path:
             self.load_video(Path(path))
 
+    def _start_camera_capture(self) -> None:
+        if self._camera_worker is not None:
+            self._stop_live_camera()
+            return
+        self._live_mode = True
+        self._live_payload = None
+        self._person_payloads = []
+        self._current_video = None
+        self.duration = 0.0
+        self._pause()
+        self.video_panel.close_video()
+        self.video_panel.set_live_placeholder("等待摄像头画面")
+        self.video_card_title.setText("实时摄像头")
+        self.main_splitter.setSizes([640, 640])
+        self.crab_view.set_actors([])
+        # Keep the preview still until the camera produces a usable human
+        # reference. The idle wave looked like a bad live retarget when the
+        # camera was pointed away from the dancer.
+        self.idle_timer.stop()
+        self.train_btn.setEnabled(False)
+        self.live_train_btn.setEnabled(False)
+        self.live_train_btn.setText("等待动作窗口…")
+        self.camera_btn.setText("停止摄像头")
+        self.video_panel.end_progress()
+
+        processor = LiveRetargetWorker(self)
+        processor.reference_ready.connect(self._on_live_reference)
+        processor.update_failed.connect(self._on_live_retarget_failed)
+        self._live_retarget_worker = processor
+        processor.start()
+
+        camera = LiveCameraWorker(parent=self)
+        camera.frame_ready.connect(self._on_live_camera_frame)
+        camera.pose_ready.connect(processor.submit_pose)
+        camera.status.connect(self.statusBar().showMessage)
+        camera.failed.connect(self._on_live_camera_failed)
+        self._camera_worker = camera
+        camera.start()
+
+    def _on_live_camera_frame(self, frame) -> None:
+        if not self._live_mode:
+            return
+        self.video_panel.show_live_frame(frame)
+        if self._train_page is not None and self._live_mode:
+            self._train_page.set_live_camera_frame(frame)
+
+    def _stop_live_camera(self) -> None:
+        camera, self._camera_worker = self._camera_worker, None
+        if camera is not None:
+            camera.stop()
+            camera.wait(5000)
+        processor, self._live_retarget_worker = self._live_retarget_worker, None
+        if processor is not None:
+            processor.stop()
+            processor.wait(5000)
+        self._live_mode = False
+        self.video_card_title.setText("导入视频")
+        self.main_splitter.setSizes([640, 640])
+        self.camera_btn.setText("实时摄像头")
+        self.live_train_btn.setEnabled(False)
+        self.live_train_btn.setText("开始实时训练")
+        if self._live_training and self._train_page is not None:
+            self._train_page.stop_training()
+        self._live_training = False
+        if self.duration <= 0:
+            self._idle_start = time.monotonic()
+            self.idle_timer.start()
+        self.statusBar().showMessage("实时摄像头已停止")
+
+    def _on_live_camera_failed(self, message: str) -> None:
+        self.statusBar().showMessage(f"摄像头分析失败：{message}", 8000)
+        self._stop_live_camera()
+
+    def _on_live_retarget_failed(self, message: str) -> None:
+        self.statusBar().showMessage(f"动作映射暂不可用：{message}", 5000)
+
+    def _on_live_reference(self, payload: dict) -> None:
+        if not self._live_mode:
+            return
+        self._live_payload = payload
+        person = {
+            "kps": payload["kps"],
+            "channels": payload["channels"],
+            "table": payload["table"],
+            "valid_pct": payload["valid_pct"],
+        }
+        self._person_payloads = [person]
+        if self.crab_view.actors:
+            self.crab_view.update_live_reference(
+                payload["table"], payload["channels"])
+        else:
+            self._apply_person_mode()
+        now = time.monotonic()
+        if now - self._last_live_curve_update >= 0.25:
+            self.curves.set_channels(payload["channels"])
+            self.curves.set_table(
+                payload["table"],
+                ranges={j: tuple(np.degrees(
+                    self.crab_view.crab.joint_range[f"LF_J{j}_joint"]))
+                    for j in range(5)})
+            self._last_live_curve_update = now
+        self.crab_view.show_time(float(payload["table"].times[-1]), force=True)
+        self.idle_timer.stop()
+        self.train_btn.setEnabled(True)
+        self.live_train_btn.setText("开始实时训练")
+        self.live_train_btn.setEnabled(True)
+        if self._train_page is not None and self._live_training:
+            self._train_page.update_live_reference(payload["table"])
+        self.statusBar().showMessage(
+            f"实时动作已更新 · 识别质量 {payload['valid_pct']:.0f}%")
+
+    def _toggle_live_training(self) -> None:
+        if self._live_training:
+            if self._train_page is not None:
+                self._train_page.stop_training()
+            self._live_training = False
+            self.live_train_btn.setText("开始实时训练")
+            self.live_train_btn.setEnabled(self._live_payload is not None)
+            return
+        if self._live_payload is None:
+            self.statusBar().showMessage("正在采集动作窗口，请保持身体在画面中", 3000)
+            return
+        self._open_train_page()
+        if self._train_page is None:
+            return
+        self._train_page.start_live_training()
+
+    def _on_live_training_changed(self, active: bool) -> None:
+        self._live_training = active
+        self.live_train_btn.setText(
+            "停止实时训练" if active else "开始实时训练")
+        self.live_train_btn.setEnabled(
+            self._live_mode and self._live_payload is not None)
+
     def _cancel_analysis(self) -> bool:
         """Force-stop the in-process Sports2D call after user confirmation.
 
@@ -636,6 +788,12 @@ class MainWindow(QMainWindow):
         return True
 
     def load_video(self, path: Path) -> None:
+        if self._camera_worker is not None:
+            self._stop_live_camera()
+        self._live_payload = None
+        self._live_mode = False
+        self.live_train_btn.setText("开始实时训练")
+        self.live_train_btn.setEnabled(False)
         if self.worker is not None and self.worker.isRunning():
             if QMessageBox.question(
                     self, "正在识别",
@@ -832,9 +990,12 @@ class MainWindow(QMainWindow):
         return persons[idx], idx
 
     def _open_train_page(self) -> None:
-        payload, idx = self._primary_payload()
+        if self._live_mode:
+            payload, idx = self._live_payload, 0
+        else:
+            payload, idx = self._primary_payload()
         if payload is None:
-            self.statusBar().showMessage("先导入并识别一个舞蹈视频", 4000)
+            self.statusBar().showMessage("等待摄像头动作窗口稳定后开始训练", 4000)
             return
         # First arrival at training: diagnose once and offer to install.
         if (not os.environ.get("CRAB_SKIP_ENV_PROMPT")
@@ -844,17 +1005,21 @@ class MainWindow(QMainWindow):
             self._open_environment(first_run=True)
         self._pause()
         video = self._current_video
-        stem = video.stem if video else "motion"
+        stem = "摄像头实时动作" if self._live_mode else (
+            video.stem if video else "motion")
         meta = {
             "video": str(video or ""),
             "video_name": stem,
             "video_stem": stem,
-            "tag": video_hash(video)[:16] if video else "ref",
+            "tag": video_hash(video)[:16] if video else (
+                "camera-live" if self._live_mode else "ref"),
             "person": f"人物 {idx + 1}",
         }
         if self._train_page is None:
             self._train_page = TrainPage(self)
             self._train_page.back_requested.connect(self._close_train_page)
+            self._train_page.live_training_changed.connect(
+                self._on_live_training_changed)
             self.stack.addWidget(self._train_page)
         self._train_page.set_reference(payload["table"], meta)
         self.stack.setCurrentIndex(1)
@@ -929,6 +1094,12 @@ class MainWindow(QMainWindow):
             self._env_dialog.close()
         if self._train_page is not None:
             self._train_page.shutdown()
+        if self._camera_worker is not None:
+            self._camera_worker.stop()
+            self._camera_worker.wait(3000)
+        if self._live_retarget_worker is not None:
+            self._live_retarget_worker.stop()
+            self._live_retarget_worker.wait(3000)
         worker = self.worker
         if worker is not None and worker.isRunning():
             # A running Sports2D analysis cannot be interrupted mid-call.

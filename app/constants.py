@@ -342,5 +342,4 @@ CRAB_BACKGROUNDS: list[dict] = [
 
 # ---------------------------------------------------- video / playback ----
 PLAYBACK_FPS = 30          # UI timer; video frames are looked up by time
-CRAB_RENDER_FPS = 30       # throttle for the MuJoCo offscreen render
 CURVE_UPDATE_EVERY = 2     # matplotlib cursor redraw every N ticks

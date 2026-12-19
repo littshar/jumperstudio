@@ -33,8 +33,134 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import os
+import shutil
 import sys
+import threading
+import time
 from pathlib import Path
+
+
+class _LiveMotionSync:
+    """Convert a changing dance clip and refresh the live command at step edges."""
+
+    _FIELDS = (
+        "joint_pos", "joint_vel", "body_pos_w", "body_quat_w",
+        "body_lin_vel_w", "body_ang_vel_w",
+    )
+
+    def __init__(self, env):
+        self.env = getattr(env, "unwrapped", env)
+        self.term = self.env.command_manager.get_term("motion")
+        self.motion = self.term.motion
+        self.motion_file = Path(self.term.cfg.motion_file)
+        self.media = self.motion_file.parent.parent
+        self.source = self.media / "crab.npz"
+        self.pending = threading.Event()
+        self._snapshot_lock = threading.Lock()
+        self._pending_snapshot: Path | None = None
+        self.stop_event = threading.Event()
+        self._attempted = self._signature()
+        self._thread = threading.Thread(
+            target=self._convert_updates, name="jumper-live-motion-sync",
+            daemon=True)
+        self._thread.start()
+        print(f"[crab] live motion source -> {self.source}", flush=True)
+
+    def _signature(self):
+        try:
+            stat = self.source.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
+
+    def _convert_updates(self) -> None:
+        try:
+            from tasks.jumper.common.dance.motion import ensure_motion_npz
+        except Exception as exc:  # noqa: BLE001
+            print(f"[crab] live motion sync unavailable: {exc}", flush=True)
+            return
+        while not self.stop_event.wait(0.05):
+            signature = self._signature()
+            if not signature or signature == self._attempted:
+                continue
+            try:
+                converted = ensure_motion_npz(float(self.env.step_dt), self.media)
+                if self.stop_event.is_set():
+                    break
+                if self._signature() != signature:
+                    continue
+                snapshot = converted.with_name(
+                    f"{converted.stem}.live.{signature[0]}.{time.time_ns()}.npz")
+                temporary = snapshot.with_name(snapshot.stem + ".tmp.npz")
+                shutil.copyfile(converted, temporary)
+                os.replace(temporary, snapshot)
+                with self._snapshot_lock:
+                    old_snapshot = self._pending_snapshot
+                    self._pending_snapshot = snapshot
+                if old_snapshot is not None:
+                    old_snapshot.unlink(missing_ok=True)
+                self._attempted = signature
+                self.pending.set()
+                print("[crab] new camera reference converted", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                self._attempted = signature
+                print(f"[crab] live reference rejected: {type(exc).__name__}: "
+                      f"{exc}", flush=True)
+
+    def refresh_at_step_edge(self) -> None:
+        if not self.pending.is_set():
+            return
+        self.pending.clear()
+        import torch
+        import numpy as np
+
+        with self._snapshot_lock:
+            snapshot, self._pending_snapshot = self._pending_snapshot, None
+            if snapshot is None:
+                return
+            with np.load(snapshot) as data:
+                arrays = {name: np.asarray(data[name]).copy()
+                          for name in self._FIELDS}
+        snapshot.unlink(missing_ok=True)
+        current = {
+            "joint_pos": self.motion.joint_pos,
+            "joint_vel": self.motion.joint_vel,
+            "body_pos_w": self.motion._body_pos_w,
+            "body_quat_w": self.motion._body_quat_w,
+            "body_lin_vel_w": self.motion._body_lin_vel_w,
+            "body_ang_vel_w": self.motion._body_ang_vel_w,
+        }
+        if any(arrays[name].shape != tuple(current[name].shape)
+               or not np.isfinite(arrays[name]).all()
+               for name in self._FIELDS):
+            print("[crab] live reference skipped because its shape changed "
+                  "or it contains non-finite values", flush=True)
+            return
+        tensors = {
+            name: torch.as_tensor(value, dtype=torch.float32,
+                                  device=self.motion.joint_pos.device)
+            for name, value in arrays.items()
+        }
+        self.motion.joint_pos = tensors["joint_pos"]
+        self.motion.joint_vel = tensors["joint_vel"]
+        self.motion._body_pos_w = tensors["body_pos_w"]
+        self.motion._body_quat_w = tensors["body_quat_w"]
+        self.motion._body_lin_vel_w = tensors["body_lin_vel_w"]
+        self.motion._body_ang_vel_w = tensors["body_ang_vel_w"]
+        indexes = self.motion._body_indexes
+        self.motion.body_pos_w = self.motion._body_pos_w[:, indexes]
+        self.motion.body_quat_w = self.motion._body_quat_w[:, indexes]
+        self.motion.body_lin_vel_w = self.motion._body_lin_vel_w[:, indexes]
+        self.motion.body_ang_vel_w = self.motion._body_ang_vel_w[:, indexes]
+        print("[crab] PPO motion reference refreshed", flush=True)
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self._thread.join(timeout=2.0)
+        with self._snapshot_lock:
+            snapshot, self._pending_snapshot = self._pending_snapshot, None
+        if snapshot is not None:
+            snapshot.unlink(missing_ok=True)
 
 
 def _load_train_module():
@@ -126,6 +252,14 @@ def _live_viewer(module):
 
     @contextlib.contextmanager
     def maybe_live(env, args):
+        motion_sync = None
+        if os.environ.get("CRAB_JUMPER_LIVE_MOTION") == "1":
+            try:
+                motion_sync = _LiveMotionSync(env)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[crab] live motion sync unavailable: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
+
         def size_arg(name):
             text = os.environ.get(name, "480x360")
             try:
@@ -164,13 +298,19 @@ def _live_viewer(module):
                 "CRAB_JUMPER_PREVIEW_FPS", "CRAB_JUMPER_PREVIEW_SIZE")
             if preview is not None:
                 writers.append(preview)
-        if not writers:
+        if not writers and motion_sync is None:
             yield None
             return
         original_step = env.step
 
         def step(actions):
             result = original_step(actions)
+            if motion_sync is not None:
+                try:
+                    motion_sync.refresh_at_step_edge()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[crab] live motion refresh failed: "
+                          f"{type(exc).__name__}: {exc}", flush=True)
             for w in list(writers):
                 try:
                     w.maybe_update()
@@ -187,6 +327,8 @@ def _live_viewer(module):
                   f"{type(exc).__name__}: {exc}", flush=True)
             for w in writers:
                 w.close()
+            if motion_sync is not None:
+                motion_sync.close()
             yield None
             return
         try:
@@ -196,6 +338,8 @@ def _live_viewer(module):
                 env.step = original_step
             for w in writers:
                 w.close()
+            if motion_sync is not None:
+                motion_sync.close()
 
     return maybe_live
 

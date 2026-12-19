@@ -25,7 +25,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
 
 1. 检查 Windows / Python 3.11–3.13 / NVIDIA 驱动 / C++ 编译器提示；
 2. 建应用 `.venv`，装 `requirements.txt`，按显卡架构装 CUDA 版 torch，缺资源时用镜像下载机器人模型，跑 `run.py --selftest`，创建桌面快捷方式；
-3. 克隆 Jumper 到 `D:\jumper_ws`（直连失败自动走 `ghfast.top` 镜像），建 `.venv`，装 CUDA torch，`pip install -e .` 安装 mjlab/rsl_rl 等依赖，并用 `scripts/train.py --list` 验证任务注册；
+3. 下载 Jumper 到 `D:\jumper_ws`（先尝试 ghproxy.net 源码归档，再回退 GitHub、gitclone、ghproxy.net、ghfast.top 浅克隆），建 `.venv`，装 CUDA torch，`pip install -e .` 安装 mjlab/rsl_rl 等依赖，并用 `scripts/train.py --list` 验证任务注册；PyPI 失败时切到清华镜像，PyTorch CUDA wheel 失败时尝试阿里云 PyTorch 镜像；
 4. 退出前打印所有路径与下一步。
 
 常用参数：
@@ -145,10 +145,11 @@ uninstall_windows.bat -Components jumper,shortcut,cache -Yes
 
 ### 在应用里开始训练
 
-1. 打开应用（桌面快捷方式 `Jumper Studio`），导入舞蹈视频并识别；
-2. 右上角「进入训练 →」；
-3. 训练页底部后端选「PPO · 参考跟踪」，点「开始」；
-4. 应用会自动：导出片段到 `D:\jumper_ws\tasks\jumper\dance_crab\media\crab.npz` →
+1. 打开应用（桌面快捷方式 `Jumper Studio`），导入视频识别动作，或点「实时摄像头」开启姿态捕捉；
+2. 摄像头原始预览约 30 FPS，轻量姿态模型实测约 11 FPS 更新人体骨架。动作窗口约 0.6 秒就绪后可点「开始实时训练」；
+3. PPO 先用当前窗口启动，随后目标约每 0.2 秒把最新摄像头动作送入运行中的训练参考。训练页同时显示摄像头分析画面和仿真画面；
+4. 摄像头实时模式不需要先录完整视频。停止训练后，姿态捕捉仍会继续，直到点「停止摄像头」；
+5. PPO 模式会自动：导出动作到 `D:\jumper_ws\tasks\jumper\dance_crab\media\crab.npz` →
    用内置的固定预训练权重 `assets/pretrained/dance_base.pt` 调用 `scripts/train.py --backend warp --device cuda:0 --checkpoint ...` →
    训练结束后用 `scripts/play.py` 录完整段策略回放。
 
@@ -157,7 +158,7 @@ uninstall_windows.bat -Components jumper,shortcut,cache -Yes
 `assets/pretrained/dance_base.pt` 并把 `assets/pretrained/dance_base.json` 的
 `iteration` 改成对应轮次即可。
 
-训练环境路径不是默认 `D:\jumper_ws` 时，设置环境变量 `CRAB_JUMPER_WS` 再启动应用。
+训练环境路径不是默认 `D:\jumper_ws` 时，设置环境变量 `CRAB_JUMPER_WS` 再启动应用。已下载 Jumper 源码压缩包时，可解压后将变量指向含 `scripts\train.py` 的目录。
 
 ### 微调耗时（RTX 4060 Laptop 实测）
 
@@ -196,8 +197,7 @@ uninstall_windows.bat -Components jumper,shortcut,cache -Yes
 
 ## 常见问题
 
-- **GitHub 连不上**：克隆和资源下载都支持 `ghfast.top` 镜像（脚本默认）；私有网络可换
-  `-GithubMirror`。PyTorch 官方 index 与 PyPI 可直连。
+- **GitHub / PyPI 连不上**：安装脚本依次尝试多个 GitHub 代理，并在 PyPI 下载失败时切换清华镜像；PyTorch CUDA wheel 失败时切换阿里云 PyTorch 镜像。资源下载支持 `-GithubMirror`。
 - **`nvidia-smi` 报错 / 没显卡**：GPU 训练不可用；应用仍可用 CPU 试训（ES）。装好 NVIDIA
   驱动后重开终端。
 - **`torch.cuda.is_available()` 是 False**：torch 装成了 CPU 版；用脚本重装对应 CUDA 构建。

@@ -105,6 +105,11 @@ Tests should use `QT_QPA_PLATFORM=offscreen` (the test modules set it) and
 - Simple, dark, no decorative tutorial text. Use tooltips for explanations.
 - Chinese labels; no explanatory parentheses in visible labels.
 - All long operations in QThread/subprocess; never block the GUI thread.
+- Camera mode streams RTMLib poses continuously without requiring a recording.
+  Keep its rolling reference window at a fixed frame count so PPO can refresh
+  `MotionLoader` tensors safely at simulation-step boundaries.
+- Live PPO updates are written atomically to the active dance clip and converted
+  by `jumper_live_train.py`; keep conversion and tensor replacement off the GUI thread.
 - Centralize button enable/disable in `TrainPage._sync_buttons()`; do not
   hand-toggle start/stop/preview buttons in multiple callbacks.
 - Keep the training log append-only; move the cursor to the end.

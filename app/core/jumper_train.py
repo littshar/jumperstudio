@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import statistics
 import subprocess
@@ -584,7 +585,8 @@ class JumperTrainWorker(QThread):
 
     def __init__(self, table, params, render: bool = True,
                  record_preview: bool = True, checkpoint: Path | None = None,
-                 workspace: Path | None = None, parent=None):
+                 workspace: Path | None = None, live_motion: bool = False,
+                 parent=None):
         super().__init__(parent)
         self.table = table
         self.params = params
@@ -594,6 +596,7 @@ class JumperTrainWorker(QThread):
         # checkpoint so Start continues that run instead of restarting.
         self.checkpoint = Path(checkpoint) if checkpoint else None
         self.workspace = Path(workspace or workspace_path())
+        self.live_motion = bool(live_motion)
         self._proc: subprocess.Popen | None = None
         self._stopping = False
         self._run_dir: Path | None = None
@@ -606,12 +609,79 @@ class JumperTrainWorker(QThread):
         self._iter_times: list[float] = []
         self._frame_stop: threading.Event | None = None
         self._preview_frame_stop: threading.Event | None = None
+        self._live_update_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._live_update_stop: threading.Event | None = None
+        self._live_update_thread: threading.Thread | None = None
+        self._live_clip: Path | None = None
+
+    def update_live_table(self, table) -> None:
+        """Queue the newest rolling camera reference while PPO is running."""
+        if not self.live_motion:
+            return
+        while True:
+            try:
+                self._live_update_queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._live_update_queue.put_nowait(table)
+        except queue.Full:
+            pass
+
+    def _start_live_updates(self, clip: Path) -> None:
+        self._live_clip = Path(clip)
+        self._live_update_stop = threading.Event()
+        stop = self._live_update_stop
+
+        def update() -> None:
+            crab = None
+            try:
+                crab = CrabModel()
+                while not stop.is_set():
+                    try:
+                        table = self._live_update_queue.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    temp = self._live_clip.with_name("crab.live.tmp.npz")
+                    try:
+                        build_dance_clip(table, crab, temp)
+                    except Exception as exc:  # noqa: BLE001
+                        if not stop.is_set():
+                            self.log.emit(
+                                f"实时参考未通过动作校验：{type(exc).__name__}: {exc}")
+                        continue
+                    if stop.is_set():
+                        temp.unlink(missing_ok=True)
+                        break
+                    os.replace(temp, self._live_clip)
+                    self.log.emit("摄像头参考已更新 · PPO 将在后续仿真步刷新")
+            except Exception as exc:  # noqa: BLE001
+                if not stop.is_set():
+                    self.log.emit(f"实时参考更新失败：{type(exc).__name__}: {exc}")
+            finally:
+                if crab is not None:
+                    crab.close()
+
+        self._live_update_thread = threading.Thread(
+            target=update, name="jumper-live-motion", daemon=True)
+        self._live_update_thread.start()
+
+    def _stop_live_updates(self, wait: bool = True) -> None:
+        stop = self._live_update_stop
+        if stop is not None:
+            stop.set()
+        thread = self._live_update_thread
+        if wait and thread is not None:
+            thread.join()
+            self._live_update_thread = None
+            self._live_update_stop = None
 
     # ------------------------------------------------------------ control ----
     def request_stop(self) -> None:
         self._stopping = True
         self._stop_frame_poll()
         self._stop_preview_poll()
+        self._stop_live_updates(wait=False)
         proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
@@ -698,6 +768,8 @@ class JumperTrainWorker(QThread):
             finally:
                 crab.close()
             self._clip_duration = float(info["duration_s"])
+            if self.live_motion:
+                self._start_live_updates(Path(info["clip"]))
             if self._stopping:
                 self.log.emit("已取消")
                 return
@@ -723,6 +795,8 @@ class JumperTrainWorker(QThread):
                     "CRAB_JUMPER_FRAME_SIZE": "480x360",
                 }
                 self._start_frame_poll(frames)
+            if self.live_motion:
+                extra_env["CRAB_JUMPER_LIVE_MOTION"] = "1"
             base = Path(base)
             meta = pretrained_meta()
             where = (f"第 {meta['iteration']} 轮"
@@ -759,6 +833,7 @@ class JumperTrainWorker(QThread):
         finally:
             self._stop_frame_poll()
             self._stop_preview_poll()
+            self._stop_live_updates()
             if self._proc is not None:
                 try:
                     if self._proc.stdout:

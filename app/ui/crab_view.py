@@ -30,7 +30,7 @@ from app.constants import (
     CLAW_J1_MIN_DEG,
     CLAW_J1_OFFSET_DEG, CLAW_J3_OFFSET_DEG,
     CLAW_J0_CROSS_LIMIT_DEG, CRAB_BACKGROUNDS,
-    CRAB_FRONT_YAW_OFFSET_DEG, CRAB_RENDER_FPS, HEIGHT_FACTOR_MAX,
+    CRAB_FRONT_YAW_OFFSET_DEG, HEIGHT_FACTOR_MAX,
     HEIGHT_FACTOR_MIN, HOME, JUMP_HOP_GAIN, K_PITCH, K_ROLL, K_YAW,
     STAGE_SPREAD,
 )
@@ -196,7 +196,6 @@ class CrabView(QWidget):
         self._render_dead = False
         self._render_retries = 0
         self._render_detail = ""
-        self._min_render_interval = 1.0 / CRAB_RENDER_FPS
         self._last_render = 0.0
         self._last_t = None
         self._live: dict | None = None
@@ -328,6 +327,18 @@ class CrabView(QWidget):
         self._yaw_prev = None
         for a in self.actors:
             a.yaw_prev = None
+
+    def update_live_reference(self, table: CrabCommandTable,
+                              channels=None) -> None:
+        """Replace a live motion table without rebuilding its actor state."""
+        if not self.actors:
+            self.set_actors([{"table": table, "channels": channels}])
+            return
+        actor = self.actors[0]
+        actor.table = table
+        actor.channels = channels
+        self.table = table
+        self._channels = channels
         # Frame the whole stage: pull back proportionally to the spread.
         span = max((abs(a.xy[0]) + abs(a.xy[1]) for a in self.actors),
                    default=0.0)
@@ -343,7 +354,6 @@ class CrabView(QWidget):
         for a in self.actors:
             if a.channels is None:
                 a.crab.set_ghost_pose(None)
-        self._repaint_soon()
 
     def clear_actors(self) -> None:
         self.actors = []
@@ -956,7 +966,7 @@ class CrabView(QWidget):
         return np.clip(out + 0.5, 0.0, 255.0).astype(np.uint8)
 
     def show_time(self, t: float, force: bool = False) -> None:
-        """Pose the crab(s) at time t; re-render throttled to CRAB_RENDER_FPS.
+        """Pose and render the crab(s) at time t for every requested update.
 
         In probe mode the crabs freeze at the probe pose but the ghost arms
         keep following t, so the human skeleton stays in sync with the
@@ -964,10 +974,7 @@ class CrabView(QWidget):
         """
         if self._probe is None and self._manual is None and not self.actors:
             return
-        now = time.monotonic()
-        if not force and (now - self._last_render) < self._min_render_interval:
-            return
-        self._last_render = now
+        self._last_render = time.monotonic()
         self._last_t = t
         if self._probe is not None:
             self._probe_frame(t)

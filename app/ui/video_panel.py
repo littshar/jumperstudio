@@ -129,6 +129,24 @@ class VideoPanel(QWidget):
         self.show_time(0.0)
         return True
 
+    def show_live_frame(self, frame: np.ndarray) -> None:
+        """Display a camera frame without blocking the capture thread."""
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0],
+                       QImage.Format.Format_RGB888).copy()
+        self._pixmap = QPixmap.fromImage(image)
+        self._label.setText("")
+        scaled = self._pixmap.scaled(
+            self._label.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        self._label.setPixmap(scaled)
+
+    def set_live_placeholder(self, text: str) -> None:
+        self._pixmap = None
+        self._label.setPixmap(QPixmap())
+        self._label.setText(text)
+
     def set_keypoints(self, kps) -> None:
         self._kps = kps
         self._persons = [kps]

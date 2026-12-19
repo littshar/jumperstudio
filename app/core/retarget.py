@@ -1143,7 +1143,11 @@ def solve_claw_ik_pose(crab: CrabModel, angles: dict,
 
 def solve_claw_ik_series(ch: HumanChannels, crab: CrabModel,
                          base_z: np.ndarray,
-                         analytic: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+                         analytic: dict[str, np.ndarray], *,
+                         iters_a: int = CLAW_IK_ITERS_A,
+                         iters_b: int = CLAW_IK_ITERS_B,
+                         initial_lf: np.ndarray | None = None,
+                         ) -> dict[str, np.ndarray]:
     """Per-frame staged IK for the claw positioning joints J0..J3.
 
     Each frame runs the two-stage solve of _claw_dls: stage A matches the
@@ -1168,7 +1172,11 @@ def solve_claw_ik_series(ch: HumanChannels, crab: CrabModel,
 
     n = len(ch.times)
     out = {name: np.empty(n) for leg in CLAWS for name in names[leg]}
-    q_prev: dict[str, np.ndarray | None] = {leg: None for leg in CLAWS}
+    seed = (None if initial_lf is None else
+            np.asarray(initial_lf, dtype=float).reshape(4).copy())
+    q_prev: dict[str, np.ndarray | None] = {
+        leg: (None if seed is None else seed.copy()) for leg in CLAWS
+    }
 
     # Base parked at the origin, identity attitude; only its height follows
     # base_z so the palm floor clamp tracks the crouch.
@@ -1220,7 +1228,7 @@ def solve_claw_ik_series(ch: HumanChannels, crab: CrabModel,
             best: tuple | None = None
             for s in seeds:
                 sol = _claw_dls(crab, ctx, "LF", targets, s, lo_w, hi_w,
-                                CLAW_IK_ITERS_A, CLAW_IK_ITERS_B)
+                                iters_a, iters_b)
                 if best is None or _sol_key(sol) < _sol_key(best):
                     best = sol
             if best[1] > CLAW_IK_RETRY_DIR_DEG or best[3] > 1e-6:
@@ -1237,7 +1245,7 @@ def solve_claw_ik_series(ch: HumanChannels, crab: CrabModel,
                     hi3 = np.minimum(hi["LF"], q_prev[leg] + 3 * CLAW_IK_VSTEP)
                 for s in (q_ref["LF"], an_i):
                     sol = _claw_dls(crab, ctx, "LF", targets, s, lo3, hi3,
-                                    CLAW_IK_ITERS_A, CLAW_IK_ITERS_B)
+                                    iters_a, iters_b)
                     if _sol_key(sol) < _sol_key(best):
                         best = sol
             q_sol = _floor_fix(crab, ctx, best[0] + ctx["anchor_offset"])
@@ -1304,7 +1312,10 @@ def arm_channels_from_points(shoulder: np.ndarray, elbow: np.ndarray,
 
 
 def build_crab_commands(ch: HumanChannels, crab: CrabModel,
-                        claw_ik: bool = False) -> CrabCommandTable:
+                        claw_ik: bool = False, *,
+                        live: bool = False,
+                        initial_claw: dict[str, float] | None = None
+                        ) -> CrabCommandTable:
     """Map human channels to crab body + claw commands (per sample time).
 
     claw_ik=True replaces the analytic J0..J3 channel mapping with the
@@ -1417,7 +1428,14 @@ def build_crab_commands(ch: HumanChannels, crab: CrabModel,
         # Direction-tracking IK (staged u1/u2 solve), calibrated by the
         # user's anchor correspondence through ctx["anchor_offset"]. The
         # analytic table above seeded the solve and supplies J4.
-        ik = solve_claw_ik_series(ch, crab, base_z, claw)
+        ik = solve_claw_ik_series(
+            ch, crab, base_z, claw,
+            iters_a=3 if live else CLAW_IK_ITERS_A,
+            iters_b=1 if live else CLAW_IK_ITERS_B,
+            initial_lf=(np.asarray([
+                initial_claw[f"LF_J{joint}_joint"] for joint in range(4)],
+                dtype=float) if live and initial_claw else None),
+        )
         for jname, arr in ik.items():
             smoothed = moving_average(_fill_gaps(arr, 15), CLAW_SMOOTH_WIN)
             lo, hi = crab.joint_range[jname]
@@ -1486,7 +1504,8 @@ def build_crab_commands(ch: HumanChannels, crab: CrabModel,
     # Last line of defence: only frames whose claw meshes touch are nudged
     # outward. This runs after the speed limit so the resolved pose is what
     # the preview and the exported Jumper clip actually use.
-    _resolve_claw_collisions(claw, crab, signs)
+    if not live:
+        _resolve_claw_collisions(claw, crab, signs)
 
     # Leg raises lift the same-side walking legs (rear partner follows at a
     # fraction); jump stays a scalar the view adds on top of base_z.

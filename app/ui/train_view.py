@@ -280,6 +280,7 @@ class TrainPage(QWidget):
     """The full-page training UI (replaces the main page while shown)."""
 
     back_requested = Signal()
+    live_training_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -293,6 +294,7 @@ class TrainPage(QWidget):
         # Stop continues it; importing a new dance clears it.
         self._continue_ckpt: str | None = None
         self._stop_pending = False
+        self._live_training = False
         self._auto_preview_after_stop = False
         self._backend = "jumper"
         self._weights: str | None = None
@@ -398,6 +400,7 @@ class TrainPage(QWidget):
         video_lay.setContentsMargins(0, 0, 0, 0)
         video_lay.setSpacing(4)
         video_cap = QLabel("原视频")
+        self._video_caption = video_cap
         video_cap.setStyleSheet("color:#8b949e;")
         video_lay.addWidget(video_cap)
         video_lay.addWidget(self.video_img, stretch=1)
@@ -579,7 +582,11 @@ class TrainPage(QWidget):
         self.preview_pause_btn.blockSignals(False)
         self.replay_btn.setEnabled(False)
         self._table = table
+        self._live_training = False
         self._meta = dict(meta or {})
+        self._video_caption.setText(
+            "摄像头实时分析" if self._meta.get("tag") == "camera-live"
+            else "原视频")
         self._weights = None
         self._run_dir = None
         self._continue_ckpt = None
@@ -612,6 +619,22 @@ class TrainPage(QWidget):
         self._apply_backend_ui()
         self._sync_buttons()
         self._open_video_source()
+
+    def update_live_reference(self, table) -> None:
+        """Replace the rolling reference without resetting the PPO run."""
+        self._table = table
+        self._frame_count = len(np.asarray(table.times))
+        self._jump_segs = self._jump_segments(table)
+        worker = self._jumper
+        if self._live_training and self._running(worker):
+            worker.update_live_table(table)
+
+    def set_live_camera_frame(self, frame: np.ndarray) -> None:
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0],
+                       QImage.Format.Format_RGB888).copy()
+        self._video_caption.setText("摄像头实时分析")
+        self._set_pixmap(self.video_img, image)
 
     @staticmethod
     def _jump_segments(table) -> list[tuple[float, float]]:
@@ -685,7 +708,7 @@ class TrainPage(QWidget):
                 or self._running(self._jumper)
                 or self._running(self._preview_worker))
 
-    def start_training(self) -> None:
+    def start_training(self, live_motion: bool = False) -> None:
         if self._table is None:
             self._log("先导入一个动作轨道")
             return
@@ -714,10 +737,25 @@ class TrainPage(QWidget):
         self.stop_btn.setEnabled(True)
         self.backend_combo.setEnabled(False)
         if self._backend == "jumper":
-            self._start_jumper()
+            self._start_jumper(live_motion=live_motion)
         else:
             self._start_es()
         self._sync_buttons()
+
+    def start_live_training(self) -> None:
+        ppo_index = self.backend_combo.findData("jumper")
+        if self._busy() or self._stop_pending:
+            self._log("已有训练或回放正在运行")
+            return
+        if (ppo_index < 0
+                or not self.backend_combo.model().item(ppo_index).isEnabled()):
+            self._log("PPO 后端不可用，无法实时更新训练参考")
+            return
+        self.backend_combo.setCurrentIndex(ppo_index)
+        self._live_training = True
+        self.start_training(live_motion=True)
+        self._show_right_page(1)
+        self.live_training_changed.emit(self._live_training)
 
     def _start_es(self) -> None:
         params = self._params_override or dataclasses.replace(
@@ -741,7 +779,7 @@ class TrainPage(QWidget):
         self._worker = worker
         worker.start()
 
-    def _start_jumper(self) -> None:
+    def _start_jumper(self, live_motion: bool = False) -> None:
         resume = (self._continue_ckpt
                   if self._continue_ckpt and Path(self._continue_ckpt).is_file()
                   else None)
@@ -759,7 +797,8 @@ class TrainPage(QWidget):
         self._log(
             f"PPO · {params.sm_num_envs} 环境 · {total} 轮 · "
             f"约 {total * per_iter / 60:.0f} 分钟"
-            + (f" · 从 {Path(resume).name} 继续" if resume else ""))
+            + (f" · 从 {Path(resume).name} 继续" if resume else "")
+            + (" · 摄像头参考实时更新" if live_motion else ""))
         self.physics_img.setPixmap(QPixmap())
         self.physics_img.setText(
             "等待实时画面…" if self.render_toggle.isChecked()
@@ -769,6 +808,7 @@ class TrainPage(QWidget):
             self._table, params,
             render=self.render_toggle.isChecked(),
             checkpoint=Path(resume) if resume else None,
+            live_motion=live_motion,
             parent=self)
         worker.log.connect(self._log)
         worker.progress.connect(self._on_progress)
@@ -792,6 +832,8 @@ class TrainPage(QWidget):
 
     def stop_training(self) -> None:
         had = self._busy()
+        was_live = self._live_training
+        self._live_training = False
         if had:
             self._stop_pending = True
         worker = self._preview_worker
@@ -807,6 +849,8 @@ class TrainPage(QWidget):
             worker.requestInterruption()
             worker.wait(3000)
         self._sync_buttons()
+        if was_live:
+            self.live_training_changed.emit(False)
 
     # ---------------------------------------------------------- callbacks ----
     def _on_progress(self, i: int, n: int) -> None:
@@ -875,6 +919,8 @@ class TrainPage(QWidget):
     def _on_jumper_finished(self) -> None:
         worker = self._jumper
         stopped = bool(worker is not None and getattr(worker, "_stopping", False))
+        was_live = self._live_training
+        self._live_training = False
         self._stop_pending = False
         if self._weights and Path(self._weights).exists():
             self.export_btn.setEnabled(True)
@@ -883,6 +929,8 @@ class TrainPage(QWidget):
         self.status_label.setText(
             "训练已停止 · 点回放录制" if stopped
             else ("训练完成 · 回放已就绪" if replay else "训练完成"))
+        if was_live:
+            self.live_training_changed.emit(False)
         if self._auto_preview_after_stop:
             self._auto_preview_after_stop = False
             if self._run_dir and self._table is not None:
